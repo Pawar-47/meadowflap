@@ -5,8 +5,8 @@ Complete native Android Studio Gradle project (`com.meadowflap.game`) built with
 ## Included Native Features
 - **3 Arcade Modes (`Classic`, `Breezy`, `Meadow Dash`)** with per-mode persistent `SharedPreferences` high scores, bobbing 2.5D pillars in Dash, and collectible golden dewdrops.
 - **Seamless 2.5D Biomes & Solid Pillars**: Horizontal ping-pong tiling across 6 non-repeating biome backgrounds (`4.6s` smoothstep crossfade + horizon mist) and 4 non-repeating closed-cap 2.5D pillar sets.
-- **Automatic Day → Noon → Night & Random Weather**: Extended cycles (`26s` per time phase, `24–36s` random Sunny/Rain/Snowfall weather), nighttime fireflies and a PNG sun.
-- **Animated Bird & Haptics**: A resolution-independent bird with glasses, wing-beat flutter, tumbling feathers, ground shadow, crash flash/shake, tactile feedback and a playful cat encounter.
+- **Automatic Day → Noon → Night & Random Weather**: Extended cycles (`26s` per time phase, `24–36s` random Sunny/Rain/Snowfall weather), nighttime fireflies and a layered corona sun.
+- **Characters and atmosphere**: A shaded, feathered bird with tortoiseshell glasses, a detailed tabby cat, layered sunlight with a corona, volumetric rain and snowfall, and beveled pillar openings. Rendering is driven by display frame callbacks.
 - **Native Pause, Mute & Back Navigation**: Top-right Pause and Mute controls, `OnBackPressedDispatcher` pause/menu flow, and notch/cutout fullscreen immersion.
 
 ## Open & Build in Android Studio
@@ -20,6 +20,3 @@ Complete native Android Studio Gradle project (`com.meadowflap.game`) built with
 Every push to `main` (and every pull request) runs `.github/workflows/android.yml` on GitHub Actions: JDK 17 + Gradle `8.9`, then `assembleDebug`. The built `app-debug.apk` is uploaded as the `meadowflap-debug-apk` artifact of the workflow run, so no local Android SDK is needed to get an installable build.
 
 To build locally with the checked-in wrapper, use `./gradlew assembleDebug` (`chmod +x gradlew` once after a fresh clone, or `bash gradlew assembleDebug`).
-
-
-Sun artwork: Twemoji, Copyright 2020 Twitter, Inc. and other contributors, licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Source: https://github.com/twitter/twemoji

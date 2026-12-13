@@ -2,6 +2,8 @@ package com.meadowflap.game
 
 import android.content.Context
 import android.graphics.*
+import android.os.Looper
+import android.view.Choreographer
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.SurfaceHolder
@@ -71,14 +73,6 @@ class GameView(context: Context) : SurfaceView(context), SurfaceHolder.Callback,
         var phase: Float
     )
 
-    private data class DriftingCloud(
-        var x: Float,
-        val y: Float,
-        val width: Float,
-        val height: Float,
-        val speed: Float
-    )
-
     private data class DistantBird(
         var x: Float,
         var y: Float,
@@ -131,8 +125,6 @@ class GameView(context: Context) : SurfaceView(context), SurfaceHolder.Callback,
         private const val BG_W = 1376f
         private const val PILLAR_W = 120f
         private const val PILLAR_GAP = 196f
-        private const val BIRD_W = 66f
-        private const val BIRD_H = 60f
         private const val BIRD_HIT_R = 19f
 
         private const val TIME_PHASE_DURATION = 26f
@@ -150,6 +142,8 @@ class GameView(context: Context) : SurfaceView(context), SurfaceHolder.Callback,
     @Volatile
     private var running = false
     private var renderThread: Thread? = null
+    private val loopLock = Any()
+    private var renderLooper: Looper? = null
     private var surfaceReady = false
     private var activityResumed = false
     private var deathSceneTime = 0f
@@ -205,13 +199,23 @@ class GameView(context: Context) : SurfaceView(context), SurfaceHolder.Callback,
     private var rainW = 0f
     private var snowW = 0f
 
-    private var sunOcclusion = 0f
-
     // Non-repeating Background & Pillar decks
     private val backgrounds: List<Bitmap>
     private val pillars: List<Bitmap>
     private val birdPath = Path()
-    private val sunBitmap: Bitmap
+    private val birdBodyShader = RadialGradient(-8f, -17f, 60f, intArrayOf(0xffffe4a0.toInt(), 0xffc8863a.toInt(), 0xff724725.toInt()), floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP)
+    private val birdWingShader = LinearGradient(-24f, -12f, 4f, 20f, 0xffe2b672.toInt(), 0xff77482c.toInt(), Shader.TileMode.CLAMP)
+    private val birdHeadShader = RadialGradient(15f, -19f, 32f, intArrayOf(0xffffe2a0.toInt(), 0xffd4954d.toInt(), 0xff9b5b2c.toInt()), floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP)
+    private val catFaceShader = RadialGradient(-21f, -48f, 37f, intArrayOf(0xffe6bd8d.toInt(), 0xffb47b55.toInt(), 0xff634735.toInt()), floatArrayOf(0f, 0.6f, 1f), Shader.TileMode.CLAMP)
+    private val catFurShader = LinearGradient(0f, -65f, 0f, 3f, 0xffd0a179.toInt(), 0xff674634.toInt(), Shader.TileMode.CLAMP)
+    private val sunHalo = RadialGradient(0f, 0f, 138f, intArrayOf(0x66ffdc8a, 0x2effc266, 0x00ffb347), floatArrayOf(0f, 0.45f, 1f), Shader.TileMode.CLAMP)
+    private val sunCorona = RadialGradient(0f, 0f, 74f, intArrayOf(0x4dffd98a, 0x2bffb85c, 0x00ff9d3d), floatArrayOf(0f, 0.5f, 1f), Shader.TileMode.CLAMP)
+    private val sunCore = RadialGradient(-8f, -9f, 36f, intArrayOf(0xffffffff.toInt(), 0xfffff3c4.toInt(), 0xfffdb43a.toInt(), 0xffef7a12.toInt()), floatArrayOf(0f, 0.42f, 0.78f, 1f), Shader.TileMode.CLAMP)
+    private val sunSpots = listOf(Triple(-8f, 6f, 3.4f), Triple(4.5f, -6.5f, 2.2f), Triple(9f, 8.5f, 1.6f))
+    private val weatherHaze = LinearGradient(0f, 0f, 0f, GROUND_Y, 0x402c4254, 0x10c4d6db, Shader.TileMode.CLAMP)
+    private val snowHaze = LinearGradient(0f, 0f, 0f, GROUND_Y, 0x25d6e7f1, 0x50e5eef2, Shader.TileMode.CLAMP)
+    private val pillarRimLight = LinearGradient(0f, 0f, PILLAR_W, 0f, 0x35fff2c9, 0x001b160d, Shader.TileMode.CLAMP)
+    private var lastTint = -1
 
     private var bgDeck = mutableListOf<Int>()
     private var currentBgIdx = 0
@@ -229,7 +233,6 @@ class GameView(context: Context) : SurfaceView(context), SurfaceHolder.Callback,
     private val wisps = mutableListOf<WindWisp>()
     private val popups = mutableListOf<FloatingPopup>()
 
-    private val clouds = mutableListOf<DriftingCloud>()
     private val distantBirds = mutableListOf<DistantBird>()
     private val fireflies = mutableListOf<Firefly>()
     private val rainDrops = mutableListOf<WeatherDrop>()
@@ -246,9 +249,6 @@ class GameView(context: Context) : SurfaceView(context), SurfaceHolder.Callback,
     private val colorMatrix = ColorMatrix()
     private val tmpSrc = Rect()
     private val tmpDst = RectF()
-    private val tmpBirdRect = RectF(-BIRD_W * 0.5f, -BIRD_H * 0.5f, BIRD_W * 0.5f, BIRD_H * 0.5f)
-    private val tmpEye1 = RectF()
-    private val tmpEye2 = RectF()
 
     // Interactive HUD & Overlay Touch Hitboxes (in logical world coords)
     private val pauseBtnRect = RectF()
@@ -278,19 +278,7 @@ class GameView(context: Context) : SurfaceView(context), SurfaceHolder.Callback,
             BitmapFactory.decodeResource(res, R.drawable.pillar_birch_25d),
             BitmapFactory.decodeResource(res, R.drawable.pillar_basalt_25d)
         )
-        sunBitmap = BitmapFactory.decodeResource(res, R.drawable.sun)
 
-        repeat(4) { i ->
-            clouds.add(
-                DriftingCloud(
-                    x = i * 320f + 120f,
-                    y = 66f + (i % 3) * 28f,
-                    width = 150f + (i % 3) * 25f,
-                    height = 56f + (i % 2) * 14f,
-                    speed = 24f + (i % 3) * 7f
-                )
-            )
-        }
         distantBirds.add(DistantBird(240f, 210f, 46f, 0.4f, 0.9f))
         distantBirds.add(DistantBird(278f, 196f, 44f, 1.3f, 0.75f))
         distantBirds.add(DistantBird(780f, 248f, 38f, 2.1f, 0.8f))
@@ -309,7 +297,7 @@ class GameView(context: Context) : SurfaceView(context), SurfaceHolder.Callback,
         repeat(110) {
             rainDrops.add(
                 WeatherDrop(
-                    x = Random.nextFloat() * 1400f,
+                    x = Random.nextFloat() * worldW,
                     y = Random.nextFloat() * GROUND_Y,
                     speed = 650f + Random.nextFloat() * 260f,
                     size = 13f + Random.nextFloat() * 10f,
@@ -320,7 +308,7 @@ class GameView(context: Context) : SurfaceView(context), SurfaceHolder.Callback,
         repeat(90) {
             snowFlakes.add(
                 WeatherDrop(
-                    x = Random.nextFloat() * 1400f,
+                    x = Random.nextFloat() * worldW,
                     y = Random.nextFloat() * GROUND_Y,
                     speed = 52f + Random.nextFloat() * 68f,
                     size = 2.2f + Random.nextFloat() * 3.2f,
@@ -424,7 +412,10 @@ class GameView(context: Context) : SurfaceView(context), SurfaceHolder.Callback,
     }
 
     private fun stopLoop() {
-        running = false
+        synchronized(loopLock) {
+            running = false
+            renderLooper?.quit()
+        }
         try {
             renderThread?.join()
         } catch (_: InterruptedException) {
@@ -438,6 +429,7 @@ class GameView(context: Context) : SurfaceView(context), SurfaceHolder.Callback,
         sound.release()
     }
 
+    @Synchronized
     fun handleBackPress(): Boolean {
         return when (gameState) {
             GameState.PLAYING -> {
@@ -619,36 +611,37 @@ class GameView(context: Context) : SurfaceView(context), SurfaceHolder.Callback,
     }
 
     override fun run() {
-        var lastNs = System.nanoTime()
-        var nextFrameNs = lastNs
-        val frameNs = 1_000_000_000L / 60L
-        while (running) {
-            val waitNs = nextFrameNs - System.nanoTime()
-            if (waitNs > 0) {
-                try {
-                    Thread.sleep(waitNs / 1_000_000L, (waitNs % 1_000_000L).toInt())
-                } catch (_: InterruptedException) {
-                    break
-                }
-            }
-            if (!running) break
-            val nowNs = System.nanoTime()
-            val dt = ((nowNs - lastNs) / 1_000_000_000f).coerceAtMost(0.05f)
-            lastNs = nowNs
-            nextFrameNs = max(nextFrameNs + frameNs, nowNs)
-
-            val canvas = try { holder.lockHardwareCanvas() } catch (_: IllegalStateException) { null }
-            if (canvas != null) {
-                try {
-                    synchronized(this) {
-                        update(dt)
-                        render(canvas)
+        Looper.prepare()
+        val looper = Looper.myLooper() ?: return
+        synchronized(loopLock) {
+            if (!running) return
+            renderLooper = looper
+        }
+        val choreographer = Choreographer.getInstance()
+        var lastFrameNs = 0L
+        val callback = object : Choreographer.FrameCallback {
+            override fun doFrame(frameTimeNanos: Long) {
+                if (!running) return
+                val dt = if (lastFrameNs == 0L) 0f else
+                    ((frameTimeNanos - lastFrameNs) / 1_000_000_000f).coerceIn(0f, 0.05f)
+                lastFrameNs = frameTimeNanos
+                val canvas = try { holder.lockHardwareCanvas() } catch (_: IllegalStateException) { null }
+                if (canvas != null) {
+                    try {
+                        synchronized(this@GameView) {
+                            update(dt)
+                            render(canvas)
+                        }
+                    } finally {
+                        holder.unlockCanvasAndPost(canvas)
                     }
-                } finally {
-                    holder.unlockCanvasAndPost(canvas)
                 }
+                if (running) choreographer.postFrameCallback(this)
             }
         }
+        choreographer.postFrameCallback(callback)
+        Looper.loop()
+        synchronized(loopLock) { renderLooper = null }
     }
 
     private fun update(dt: Float) {
@@ -702,7 +695,6 @@ class GameView(context: Context) : SurfaceView(context), SurfaceHolder.Callback,
                 }
             }
         }
-        sunOcclusion = 0f
 
         // 4. Precipitation, fireflies & bird natural blink
         if (!isPaused) {
@@ -899,7 +891,7 @@ class GameView(context: Context) : SurfaceView(context), SurfaceHolder.Callback,
                 pt.y += pt.vy * dt
                 if (pt.isFeather) {
                     pt.vy += 85f * dt
-                    pt.vx *= 0.985f
+                    pt.vx *= 0.985f.pow(dt * 60f)
                     pt.rot += pt.vRot * dt
                 }
                 pt.alpha -= dt * (if (pt.isFeather) 1.15f else 2.3f)
@@ -1037,31 +1029,79 @@ class GameView(context: Context) : SurfaceView(context), SurfaceHolder.Callback,
         if (sunVis > 0.02f) {
             val sunX = worldW * (0.74f - noonW * 0.22f)
             val sunY = 104f - noonW * 32f
+            val sunDim = (1f - 0.72f * rainW) * (1f - 0.35f * snowW)
+            // Corona: soft halo, faint streamers and a rising glare.
+            canvas.save()
+            canvas.translate(sunX, sunY)
+            val vis = (sunVis * sunDim).coerceIn(0f, 1f)
+            paint.shader = sunHalo
             paint.color = Color.WHITE
-            paint.alpha = (255 * sunVis).toInt().coerceIn(0, 255)
-            tmpDst.set(sunX - 34f, sunY - 34f, sunX + 34f, sunY + 34f)
-            canvas.drawBitmap(sunBitmap, null, tmpDst, paint)
+            paint.alpha = (225 * vis).toInt().coerceIn(0, 255)
+            canvas.drawCircle(0f, 0f, 138f, paint)
+            paint.shader = sunCorona
+            paint.alpha = (190 * vis).toInt().coerceIn(0, 255)
+            canvas.drawCircle(0f, 0f, 74f, paint)
+            paint.shader = null
+
+            // Photosphere turning slowly, with limb darkening.
+            canvas.save()
+            canvas.rotate(idleTime * 1.6f)
+            paint.shader = sunCore
+            paint.color = Color.WHITE
+            paint.alpha = (255 * vis).toInt().coerceIn(0, 255)
+            canvas.drawCircle(0f, 0f, 31f, paint)
+            paint.shader = null
+            // Granulation cells and a pair of sunspots.
+            paint.color = Color.argb((26 * vis).toInt().coerceIn(0, 255), 214, 96, 18)
+            for (i in sunSpots.indices) {
+                val s = sunSpots[i]
+                canvas.drawCircle(s.first, s.second, s.third, paint)
+            }
+            paint.color = Color.argb((34 * vis).toInt().coerceIn(0, 255), 255, 250, 214)
+            val granule = 9f
+            for (i in 0..15) {
+                val a = (i * 0.3927f) + 0.2f
+                val r = 6f + (i % 7) * 3.1f
+                canvas.drawCircle(cos(a) * r, sin(a) * r, granule * (0.6f + (i % 3) * 0.16f), paint)
+            }
+            canvas.restore()
+
+            // Outer rim light gives the disc a crisp photographic edge.
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = 1.6f
+            paint.color = Color.argb((150 * vis).toInt().coerceIn(0, 255), 255, 244, 206)
+            canvas.drawCircle(0f, 0f, 31f, paint)
+            paint.style = Paint.Style.FILL
+            paint.alpha = 255
+            canvas.restore()
+        }
+
+        // Weather atmosphere
+        if (rainW > 0.01f) {
+            paint.shader = weatherHaze
+            paint.color = Color.WHITE
+            paint.alpha = (255 * rainW).toInt().coerceIn(0, 255)
+            canvas.drawRect(0f, 0f, worldW, GROUND_Y, paint)
+            paint.shader = null
+            paint.alpha = 255
+        }
+        if (snowW > 0.01f) {
+            paint.shader = snowHaze
+            paint.color = Color.WHITE
+            paint.alpha = (255 * snowW).toInt().coerceIn(0, 255)
+            canvas.drawRect(0f, 0f, worldW, GROUND_Y, paint)
+            paint.shader = null
             paint.alpha = 255
         }
 
-        // Cloud-Over-Sun Darkness & Weather Atmosphere
-        if (sunOcclusion > 0.02f) {
-            paint.color = Color.argb((115 * sunOcclusion).toInt(), 12, 22, 40)
-            canvas.drawRect(0f, 0f, worldW, GROUND_Y, paint)
-        }
-        if (rainW > 0.01f) {
-            paint.color = Color.argb((84 * rainW).toInt(), 26, 43, 62)
-            canvas.drawRect(0f, 0f, worldW, GROUND_Y, paint)
-        }
-        if (snowW > 0.01f) {
-            paint.color = Color.argb((58 * snowW).toInt(), 219, 234, 254)
-            canvas.drawRect(0f, 0f, worldW, GROUND_Y, paint)
-        }
-
         // 3. Solid Closed 2.5D Pillars (NO inner section visible) with Weather & Time Integration
-        val darkness = 1f - nightW * 0.45f - sunOcclusion * 0.28f - rainW * 0.16f
-        colorMatrix.setScale(darkness + noonW * 0.08f, darkness + noonW * 0.02f, darkness + nightW * 0.16f, 1f)
-        tintLayerPaint.colorFilter = ColorMatrixColorFilter(colorMatrix)
+        val darkness = 1f - nightW * 0.45f - rainW * 0.16f
+        val tintKey = ((darkness * 100).toInt() shl 16) or ((noonW * 100).toInt() shl 8) or (nightW * 100).toInt()
+        if (tintKey != lastTint) {
+            colorMatrix.setScale(darkness + noonW * 0.08f, darkness + noonW * 0.02f, darkness + nightW * 0.16f, 1f)
+            tintLayerPaint.colorFilter = ColorMatrixColorFilter(colorMatrix)
+            lastTint = tintKey
+        }
 
         for (p in pipes) {
             val bmp = pillars[p.pillarIndex]
@@ -1082,9 +1122,36 @@ class GameView(context: Context) : SurfaceView(context), SurfaceHolder.Callback,
             tmpDst.set(p.x, gapBottom, p.x + PILLAR_W, gapBottom + bmp.height.toFloat())
             canvas.drawBitmap(bmp, tmpSrc, tmpDst, tintLayerPaint)
 
+            // Opening treatment: two soft occlusion bands inside the gap plus a lit
+            // lip on each cap. Purely cosmetic; collision uses the same gap values.
+            canvas.save()
+            canvas.translate(p.x, 0f)
+            paint.shader = null
+            paint.alpha = ((1f - nightW * 0.55f) * 90f).toInt().coerceIn(0, 255)
+            paint.color = Color.rgb(18, 12, 8)
+            canvas.drawRect(4f, gapTop - 13f, PILLAR_W - 4f, gapTop, paint)
+            canvas.drawRect(4f, gapBottom, PILLAR_W - 4f, gapBottom + 13f, paint)
+            paint.alpha = ((1f - nightW * 0.55f) * 48f).toInt().coerceIn(0, 255)
+            canvas.drawRect(4f, gapTop - 24f, PILLAR_W - 4f, gapTop - 13f, paint)
+            canvas.drawRect(4f, gapBottom + 13f, PILLAR_W - 4f, gapBottom + 24f, paint)
+
+            paint.shader = pillarRimLight
+            paint.color = Color.WHITE
+            paint.alpha = ((1f - nightW * 0.8f) * 200f).toInt().coerceIn(0, 255)
+            paint.strokeWidth = 1.8f
+            canvas.drawLine(3f, gapTop - 1f, PILLAR_W - 3f, gapTop - 1f, paint)
+            canvas.drawLine(3f, gapBottom + 1f, PILLAR_W - 3f, gapBottom + 1f, paint)
+            paint.strokeWidth = 1f
+            paint.alpha = ((1f - nightW * 0.8f) * 90f).toInt().coerceIn(0, 255)
+            canvas.drawLine(3f, gapTop - 3.4f, PILLAR_W - 3f, gapTop - 3.4f, paint)
+            canvas.drawLine(3f, gapBottom + 3.4f, PILLAR_W - 3f, gapBottom + 3.4f, paint)
+            paint.shader = null
+            paint.alpha = 255
+            canvas.restore()
+
             if (snowW > 0.05f) {
                 paint.color = Color.argb((245 * snowW).toInt(), 248, 250, 252)
-                tmpDst.set(p.x + 6f, gapBottom - 4f, p.x + PILLAR_W - 6f, gapBottom + 16f)
+                tmpDst.set(p.x + 8f, gapBottom + 2f, p.x + PILLAR_W - 8f, gapBottom + 12f)
                 canvas.drawRoundRect(tmpDst, 10f, 10f, paint)
             }
 
@@ -1124,7 +1191,7 @@ class GameView(context: Context) : SurfaceView(context), SurfaceHolder.Callback,
         if (groundFade > 0.005f) {
             drawSeamlessStrip(canvas, bgNext, GROUND_Y.toInt(), GROUND_H.toInt(), groundScroll, (groundFade * 255).toInt().coerceIn(0, 255))
         }
-        val groundDark = (nightW * 0.52f + sunOcclusion * 0.34f + rainW * 0.2f).coerceIn(0f, 0.75f)
+        val groundDark = (nightW * 0.52f + rainW * 0.2f).coerceIn(0f, 0.75f)
         if (groundDark > 0.02f) {
             paint.color = Color.argb((255 * groundDark).toInt(), 10, 16, 36)
             canvas.drawRect(0f, GROUND_Y, worldW, WORLD_H, paint)
@@ -1187,16 +1254,21 @@ class GameView(context: Context) : SurfaceView(context), SurfaceHolder.Callback,
 
         // 7. Foreground Precipitation (Rain Streaks & Snowflakes)
         if (rainW > 0.02f) {
-            paint.color = Color.argb((160 * rainW).toInt(), 186, 230, 253)
-            paint.strokeWidth = 2f
+            paint.strokeCap = Paint.Cap.ROUND
             for (d in rainDrops) {
-                canvas.drawLine(d.x, d.y, d.x - 5f, d.y + d.size, paint)
+                if (d.x < -20f || d.x > worldW + 20f) continue
+                paint.strokeWidth = 0.5f + d.size * 0.045f
+                paint.color = Color.argb((rainW * (45f + d.size * 3f)).toInt().coerceIn(0, 255), 216, 231, 239)
+                canvas.drawLine(d.x, d.y, d.x - d.size * 0.28f, d.y + d.size, paint)
             }
         }
         if (snowW > 0.02f) {
-            paint.color = Color.argb((225 * snowW).toInt(), 255, 255, 255)
             for (f in snowFlakes) {
-                canvas.drawCircle(f.x, f.y, f.size, paint)
+                if (f.x < -10f || f.x > worldW + 10f) continue
+                paint.color = Color.argb((snowW * 55f).toInt(), 225, 239, 255)
+                canvas.drawCircle(f.x, f.y, f.size * 1.55f, paint)
+                paint.color = Color.argb((snowW * (120f + f.size * 20f)).toInt().coerceIn(0, 255), 255, 255, 255)
+                canvas.drawCircle(f.x, f.y, f.size * 0.55f, paint)
             }
         }
 
@@ -1281,90 +1353,285 @@ class GameView(context: Context) : SurfaceView(context), SurfaceHolder.Callback,
 
     private fun drawBird(canvas: Canvas) {
         paint.style = Paint.Style.FILL
-        paint.color = Color.rgb(166, 90, 23)
-        birdPath.reset()
-        birdPath.moveTo(-18f, 4f)
-        birdPath.lineTo(-36f, -9f)
-        birdPath.lineTo(-31f, 10f)
-        birdPath.lineTo(-38f, 15f)
-        birdPath.lineTo(-17f, 18f)
-        birdPath.close()
-        canvas.drawPath(birdPath, paint)
-        paint.color = Color.rgb(194, 119, 37)
+        paint.strokeCap = Paint.Cap.ROUND
+
+        // Three tapered tail vanes fanned behind the body.
+        for (i in 0..2) {
+            val spread = -1f + i
+            birdPath.reset()
+            birdPath.moveTo(-14f, 6f + spread * 3f)
+            birdPath.lineTo(-35f - i * 3f, -2f + spread * 11f)
+            birdPath.lineTo(-31f - i * 2f, 10f + spread * 6f)
+            birdPath.close()
+            paint.color = if (i == 1) Color.rgb(198, 133, 63) else Color.rgb(150, 90, 40)
+            canvas.drawPath(birdPath, paint)
+        }
+
+        // Body mass, breast bounce light and head volume.
+        paint.shader = birdBodyShader
+        paint.color = Color.WHITE
         canvas.drawOval(-25f, -23f, 28f, 27f, paint)
-        paint.color = Color.rgb(245, 192, 91)
-        canvas.drawOval(-20f, -24f, 26f, 19f, paint)
-        paint.color = Color.rgb(255, 224, 154)
-        canvas.drawOval(-10f, 1f, 24f, 25f, paint)
-        paint.color = Color.rgb(174, 99, 33)
+        paint.shader = null
+        paint.color = Color.argb(120, 255, 231, 180)
+        canvas.drawOval(-12f, 0f, 23f, 24f, paint)
+        paint.shader = birdHeadShader
+        canvas.drawOval(2f, -25f, 34f, 2f, paint)
+        paint.shader = null
+        paint.color = Color.argb(90, 255, 245, 218)
+        canvas.drawOval(-16f, -21f, 8f, -4f, paint)
+
+        // Crown feathers.
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 2.2f
+        paint.color = Color.rgb(203, 139, 67)
+        canvas.drawLine(9f, -22f, 5f, -30f, paint)
+        canvas.drawLine(15f, -23f, 13f, -31f, paint)
+        paint.style = Paint.Style.FILL
+
+        // Wing: coverts, scalloped barbs and trailing flight feathers.
+        paint.color = Color.WHITE
+        paint.shader = birdWingShader
         canvas.save()
         canvas.rotate(-18f - flapAnim * 20f, -11f, 3f)
         canvas.drawOval(-25f, -8f, 1f, 17f, paint)
-        paint.color = Color.rgb(224, 157, 66)
-        canvas.drawOval(-23f, -8f, -1f, 10f, paint)
+        paint.shader = null
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 1.1f
+        paint.color = Color.argb(120, 84, 51, 30)
+        for (i in 0..3) {
+            val y = -4f + i * 4f
+            canvas.drawArc(-23f, y - 3f, -6f, y + 8f, 205f, 105f, false, paint)
+        }
+        paint.color = Color.argb(185, 255, 226, 170)
+        for (i in 0..3) {
+            val y = -5f + i * 4f
+            canvas.drawArc(-24f, y - 3f, -4f, y + 8f, 20f, 100f, false, paint)
+        }
+        paint.color = Color.argb(175, 120, 74, 39)
+        for (i in 0..2) {
+            canvas.drawLine(-4f, -2f + i * 3.4f, 3f + i * 1.6f, 3f + i * 3.4f, paint)
+        }
+        paint.style = Paint.Style.FILL
         canvas.restore()
-        paint.color = Color.rgb(255, 250, 230)
-        canvas.drawCircle(11f, -10f, 10f, paint)
-        canvas.drawCircle(27f, -9f, 7f, paint)
-        paint.color = Color.rgb(38, 29, 24)
-        canvas.drawCircle(14f, -9f, 4f, paint)
-        canvas.drawCircle(29f, -8f, 3f, paint)
+
+        // Eye whites.
+        paint.color = Color.rgb(255, 250, 236)
+        canvas.drawCircle(12f, -11f, 9.6f, paint)
+        canvas.drawCircle(27f, -10f, 7.2f, paint)
+
+        // Irises with a warm inner ring and a hard catchlight.
+        paint.color = Color.rgb(63, 43, 31)
+        canvas.drawCircle(13.4f, -10f, 4.3f, paint)
+        canvas.drawCircle(28.4f, -9.2f, 3.2f, paint)
+        paint.color = Color.rgb(158, 110, 60)
+        canvas.drawCircle(12.6f, -10.6f, 1.5f, paint)
         paint.color = Color.WHITE
-        canvas.drawCircle(15f, -11f, 1.5f, paint)
-        canvas.drawCircle(30f, -10f, 1f, paint)
-        paint.color = Color.rgb(242, 137, 35)
+        canvas.drawCircle(15.2f, -12.4f, 1.7f, paint)
+        canvas.drawCircle(29.6f, -10.7f, 1.1f, paint)
+
+        // Upper lid shadow keeps the eyes from reading as flat discs.
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 1.4f
+        paint.color = Color.argb(150, 148, 90, 40)
+        canvas.drawArc(2.6f, -20.6f, 21.4f, -1.4f, 196f, 148f, false, paint)
+        canvas.drawArc(20f, -17.2f, 34f, -2.8f, 196f, 150f, false, paint)
+        paint.style = Paint.Style.FILL
+
+        // Beak: lit upper mandible over a shaded lower one, with a nostril.
+        paint.color = Color.rgb(244, 143, 41)
         birdPath.reset()
-        birdPath.moveTo(23f, 0f)
-        birdPath.quadTo(35f, -3f, 38f, 5f)
-        birdPath.quadTo(33f, 13f, 23f, 9f)
+        birdPath.moveTo(24f, -1f)
+        birdPath.quadTo(36f, -4f, 39f, 4f)
+        birdPath.quadTo(34f, 6f, 25f, 5f)
         birdPath.close()
         canvas.drawPath(birdPath, paint)
+        paint.color = Color.rgb(196, 92, 26)
+        birdPath.reset()
+        birdPath.moveTo(25f, 5f)
+        birdPath.quadTo(34f, 6f, 39f, 4f)
+        birdPath.quadTo(33f, 12f, 24f, 9f)
+        birdPath.close()
+        canvas.drawPath(birdPath, paint)
+        paint.color = Color.argb(120, 255, 214, 150)
+        canvas.drawOval(27f, 0f, 37f, 3f, paint)
+        paint.color = Color.argb(140, 120, 58, 16)
+        canvas.drawCircle(28f, 1.5f, 0.9f, paint)
+
+        // Tortoiseshell glasses: outer rim, warm inner rim, lens tint and glint.
+        val leftL = 2.2f
+        val leftT = -21.2f
+        val leftR = 21.8f
+        val leftB = -1.4f
+        val rightL = 19.6f
+        val rightT = -17.8f
+        val rightR = 34.4f
+        val rightB = -2.2f
+        paint.color = Color.argb(46, 226, 244, 255)
+        canvas.drawOval(leftL, leftT, leftR, leftB, paint)
+        canvas.drawOval(rightL, rightT, rightR, rightB, paint)
         paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 4.2f
+        paint.color = Color.rgb(92, 44, 30)
+        canvas.drawOval(leftL, leftT, leftR, leftB, paint)
+        canvas.drawOval(rightL, rightT, rightR, rightB, paint)
+        paint.strokeWidth = 1.6f
+        paint.color = Color.rgb(178, 104, 62)
+        canvas.drawOval(leftL, leftT, leftR, leftB, paint)
+        canvas.drawOval(rightL, rightT, rightR, rightB, paint)
         paint.strokeWidth = 2.6f
-        paint.color = Color.rgb(44, 55, 56)
-        canvas.drawCircle(11f, -10f, 10f, paint)
-        canvas.drawCircle(27f, -9f, 7f, paint)
-        canvas.drawLine(21f, -10f, 20f, -10f, paint)
-        canvas.drawLine(1f, -11f, -6f, -13f, paint)
+        paint.color = Color.rgb(92, 44, 30)
+        canvas.drawLine(leftR - 1f, -11.4f, rightL + 1f, -11f, paint)
+        canvas.drawLine(leftL + 1f, -11.2f, -7f, -13.4f, paint)
+        paint.strokeWidth = 1.2f
+        paint.color = Color.argb(215, 255, 255, 255)
+        canvas.drawArc(leftL + 3f, leftT + 3f, leftR - 3f, leftB - 3f, 196f, 44f, false, paint)
+        canvas.drawArc(rightL + 2.5f, rightT + 2.5f, rightR - 2.5f, rightB - 2.5f, 198f, 40f, false, paint)
         paint.style = Paint.Style.FILL
     }
+
 
     private fun drawCat(canvas: Canvas, birdX: Float) {
         val approach = smoothstep((deathSceneTime / 1.1f).coerceIn(0f, 1f))
         val x = worldW + 70f + (birdX + 35f - worldW - 70f) * approach
-        val chew = if (deathSceneTime > 1.2f) sin(deathSceneTime * 16f) * 3f else 0f
+        val chew = if (deathSceneTime > 1.1f) sin(deathSceneTime * 15f) * 2.6f else 0f
+        val lunge = smoothstep(((deathSceneTime - 0.7f) / 0.5f).coerceIn(0f, 1f)) * 4f
         canvas.save()
-        canvas.translate(x, GROUND_Y - 8f)
+        canvas.translate(x - lunge, GROUND_Y - 6f)
+
+        // Contact shadow anchors the cat to the grass.
+        paint.style = Paint.Style.FILL
+        paint.color = Color.argb(72, 12, 20, 14)
+        canvas.drawOval(-30f, -5f, 46f, 4f, paint)
+
+        // Tail sweeping out behind the haunch.
         paint.style = Paint.Style.STROKE
         paint.strokeCap = Paint.Cap.ROUND
-        paint.strokeWidth = 9f
-        paint.color = Color.rgb(115, 73, 52)
-        canvas.drawArc(5f, -47f, 68f, 10f, -5f, 160f, false, paint)
+        paint.strokeWidth = 7.5f
+        paint.color = Color.rgb(148, 102, 66)
+        canvas.drawArc(-2f, -44f, 58f, 12f, -10f, 172f, false, paint)
+        paint.strokeWidth = 1.4f
+        paint.color = Color.argb(120, 90, 60, 40)
+        for (i in 0..4) {
+            val a = Math.toRadians((-6f + i * 9f).toDouble()).toFloat()
+            val px = 28f + cos(a) * 28f
+            val py = -16f + sin(a) * 28f
+            canvas.drawLine(px, py, px + 4f, py - 5f, paint)
+        }
         paint.style = Paint.Style.FILL
-        paint.color = Color.rgb(164, 110, 75)
-        canvas.drawOval(-13f, -45f, 45f, 2f, paint)
-        canvas.drawCircle(-15f, -38f + chew, 21f, paint)
+
+        // Seated body and haunch.
+        paint.shader = catFurShader
+        paint.color = Color.WHITE
+        canvas.drawOval(-9f, -42f, 41f, 3f, paint)
+        paint.shader = null
+        paint.color = Color.argb(70, 60, 40, 28)
+        canvas.drawOval(-4f, -34f, 38f, -2f, paint)
+
+        // Chest ruff and front legs with pale paws.
+        paint.color = Color.rgb(248, 231, 206)
+        canvas.drawOval(-24f, -35f, -1f, -3f, paint)
+        paint.color = Color.rgb(212, 166, 120)
+        canvas.drawRoundRect(-15f, -19f, -3f, -1f, 6f, 6f, paint)
+        canvas.drawRoundRect(-3f, -18f, 9f, -1f, 6f, 6f, paint)
+        paint.color = Color.rgb(250, 236, 214)
+        canvas.drawOval(-16f, -7f, -1f, 1f, paint)
+        canvas.drawOval(-4f, -6f, 11f, 2f, paint)
+        paint.color = Color.argb(150, 120, 84, 58)
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 1.1f
+        canvas.drawLine(-11f, -5f, -11f, -1.5f, paint)
+        canvas.drawLine(2f, -4f, 2f, -0.5f, paint)
+        paint.style = Paint.Style.FILL
+
+        // Head, cheeks and muzzle.
+        paint.shader = catFaceShader
+        paint.color = Color.WHITE
+        canvas.drawOval(-39f, -69f + chew, 7f, -21f + chew, paint)
+        paint.shader = null
+        paint.color = Color.rgb(232, 199, 165)
+        canvas.drawOval(-35f, -38f + chew, -6f, -21f + chew, paint)
+
+        // Ears with pink inner shells.
+        paint.color = Color.rgb(186, 137, 96)
         birdPath.reset()
-        birdPath.moveTo(-32f, -45f + chew)
-        birdPath.lineTo(-33f, -67f + chew)
-        birdPath.lineTo(-18f, -55f + chew)
-        birdPath.lineTo(-5f, -67f + chew)
-        birdPath.lineTo(0f, -44f + chew)
+        birdPath.moveTo(-36f, -62f + chew)
+        birdPath.lineTo(-33f, -80f + chew)
+        birdPath.lineTo(-19f, -66f + chew)
         birdPath.close()
         canvas.drawPath(birdPath, paint)
-        paint.color = Color.rgb(250, 226, 189)
-        canvas.drawOval(-31f, -36f + chew, -8f, -22f + chew, paint)
-        paint.color = Color.rgb(46, 36, 30)
-        canvas.drawCircle(-23f, -42f + chew, 2f, paint)
-        canvas.drawCircle(-10f, -42f + chew, 2f, paint)
-        canvas.drawCircle(-19f, -32f + chew, 2f, paint)
-        paint.strokeWidth = 1.5f
+        birdPath.reset()
+        birdPath.moveTo(-6f, -65f + chew)
+        birdPath.lineTo(-8f, -82f + chew)
+        birdPath.lineTo(-21f, -66f + chew)
+        birdPath.close()
+        canvas.drawPath(birdPath, paint)
+        paint.color = Color.rgb(206, 138, 140)
+        birdPath.reset()
+        birdPath.moveTo(-33f, -64f + chew)
+        birdPath.lineTo(-31f, -75f + chew)
+        birdPath.lineTo(-23f, -66f + chew)
+        birdPath.close()
+        canvas.drawPath(birdPath, paint)
+        birdPath.reset()
+        birdPath.moveTo(-9f, -66f + chew)
+        birdPath.lineTo(-10f, -77f + chew)
+        birdPath.lineTo(-19f, -66f + chew)
+        birdPath.close()
+        canvas.drawPath(birdPath, paint)
+
+        // Tabby forehead stripes and cheek ruffs.
         paint.style = Paint.Style.STROKE
-        canvas.drawLine(-29f, -30f + chew, -40f, -33f + chew, paint)
-        canvas.drawLine(-8f, -30f + chew, 3f, -33f + chew, paint)
+        paint.strokeCap = Paint.Cap.ROUND
+        paint.strokeWidth = 1.9f
+        paint.color = Color.argb(115, 88, 58, 38)
+        canvas.drawLine(-26f, -70f + chew, -24f, -62f + chew, paint)
+        canvas.drawLine(-20f, -71f + chew, -19f, -63f + chew, paint)
+        canvas.drawLine(-14f, -70f + chew, -15f, -62f + chew, paint)
+        paint.strokeWidth = 1.5f
+        canvas.drawLine(-38f, -46f + chew, -46f, -43f + chew, paint)
+        canvas.drawLine(-38f, -40f + chew, -46f, -35f + chew, paint)
+
+        // Eyes: amber discs, vertical pupils and catchlights.
+        paint.style = Paint.Style.FILL
+        paint.color = Color.rgb(250, 244, 214)
+        canvas.drawOval(-34f, -54f + chew, -23f, -42f + chew, paint)
+        canvas.drawOval(-16f, -54f + chew, -5f, -42f + chew, paint)
+        paint.color = Color.rgb(166, 198, 108)
+        canvas.drawOval(-32f, -52f + chew, -25f, -44f + chew, paint)
+        canvas.drawOval(-14f, -52f + chew, -7f, -44f + chew, paint)
+        paint.color = Color.rgb(36, 26, 20)
+        canvas.drawOval(-29.2f, -52f + chew, -27.6f, -44f + chew, paint)
+        canvas.drawOval(-11.2f, -52f + chew, -9.6f, -44f + chew, paint)
+        paint.color = Color.WHITE
+        canvas.drawCircle(-31f, -50.5f + chew, 1.3f, paint)
+        canvas.drawCircle(-13f, -50.5f + chew, 1.1f, paint)
+
+        // Nose and mouth.
+        paint.color = Color.rgb(198, 122, 116)
+        birdPath.reset()
+        birdPath.moveTo(-25f, -31f + chew)
+        birdPath.lineTo(-19f, -31f + chew)
+        birdPath.lineTo(-22f, -27.5f + chew)
+        birdPath.close()
+        canvas.drawPath(birdPath, paint)
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 1.3f
+        paint.color = Color.argb(170, 92, 60, 42)
+        canvas.drawLine(-22f, -27.5f + chew, -22f, -25f + chew, paint)
+        canvas.drawArc(-28f, -28f + chew, -22f, -23f + chew, 10f, 60f, false, paint)
+        canvas.drawArc(-22f, -28f + chew, -16f, -23f + chew, 110f, 60f, false, paint)
+
+        // Whiskers.
+        paint.strokeWidth = 0.9f
+        paint.color = Color.argb(150, 255, 250, 240)
+        canvas.drawLine(-34f, -29f + chew, -50f, -33f + chew, paint)
+        canvas.drawLine(-34f, -27f + chew, -51f, -27f + chew, paint)
+        canvas.drawLine(-10f, -29f + chew, 6f, -33f + chew, paint)
+        canvas.drawLine(-10f, -27f + chew, 7f, -27f + chew, paint)
         paint.style = Paint.Style.FILL
         canvas.restore()
     }
+
 
     private fun drawTopHudControls(canvas: Canvas) {
         // Sound Mute / Unmute button
