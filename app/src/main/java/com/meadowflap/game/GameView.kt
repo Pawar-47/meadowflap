@@ -1240,7 +1240,7 @@ class GameView(context: Context) : SurfaceView(context), SurfaceHolder.Callback,
         paint.alpha = 255
 
         // 6. Resolution-independent bird and the playful crash sequence.
-        if (gameState != GameState.GAME_OVER || deathSceneTime < 1.65f) {
+        if (gameState != GameState.GAME_OVER || deathSceneTime < 1.15f) {
             canvas.save()
             canvas.translate(birdX, birdY)
             canvas.rotate(Math.toDegrees(birdRot.toDouble()).toFloat())
