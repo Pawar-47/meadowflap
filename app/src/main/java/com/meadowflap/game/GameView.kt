@@ -150,6 +150,9 @@ class GameView(context: Context) : SurfaceView(context), SurfaceHolder.Callback,
     @Volatile
     private var running = false
     private var renderThread: Thread? = null
+    private var surfaceReady = false
+    private var activityResumed = false
+    private var deathSceneTime = 0f
 
     private var viewW = 1080
     private var viewH = 1920
@@ -202,13 +205,13 @@ class GameView(context: Context) : SurfaceView(context), SurfaceHolder.Callback,
     private var rainW = 0f
     private var snowW = 0f
 
-    // Cloud occlusion darkness when sun goes behind cloud
     private var sunOcclusion = 0f
 
     // Non-repeating Background & Pillar decks
     private val backgrounds: List<Bitmap>
     private val pillars: List<Bitmap>
-    private val birdBitmap: Bitmap
+    private val birdPath = Path()
+    private val sunBitmap: Bitmap
 
     private var bgDeck = mutableListOf<Int>()
     private var currentBgIdx = 0
@@ -275,7 +278,7 @@ class GameView(context: Context) : SurfaceView(context), SurfaceHolder.Callback,
             BitmapFactory.decodeResource(res, R.drawable.pillar_birch_25d),
             BitmapFactory.decodeResource(res, R.drawable.pillar_basalt_25d)
         )
-        birdBitmap = BitmapFactory.decodeResource(res, R.drawable.bird_25d)
+        sunBitmap = BitmapFactory.decodeResource(res, R.drawable.sun)
 
         repeat(4) { i ->
             clouds.add(
@@ -379,9 +382,11 @@ class GameView(context: Context) : SurfaceView(context), SurfaceHolder.Callback,
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
-        resumeGameLoop()
+        surfaceReady = true
+        startLoopIfReady()
     }
 
+    @Synchronized
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
         viewW = max(1, width)
         viewH = max(1, height)
@@ -391,7 +396,8 @@ class GameView(context: Context) : SurfaceView(context), SurfaceHolder.Callback,
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
-        pauseGameLoop()
+        surfaceReady = false
+        stopLoop()
     }
 
     private fun updateTouchTargets() {
@@ -401,19 +407,28 @@ class GameView(context: Context) : SurfaceView(context), SurfaceHolder.Callback,
     }
 
     fun resumeGameLoop() {
-        if (running) return
+        activityResumed = true
+        startLoopIfReady()
+    }
+
+    private fun startLoopIfReady() {
+        if (running || !surfaceReady || !activityResumed) return
         running = true
         renderThread = Thread(this, "MeadowFlapLoop").apply { start() }
     }
 
     fun pauseGameLoop() {
-        if (gameState == GameState.PLAYING) {
-            gameState = GameState.PAUSED
-        }
+        activityResumed = false
+        if (gameState == GameState.PLAYING) gameState = GameState.PAUSED
+        stopLoop()
+    }
+
+    private fun stopLoop() {
         running = false
         try {
-            renderThread?.join(500)
+            renderThread?.join()
         } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
         }
         renderThread = null
     }
@@ -474,7 +489,7 @@ class GameView(context: Context) : SurfaceView(context), SurfaceHolder.Callback,
                         return
                     }
                 }
-                startNewRunAndFlap()
+                if (primaryCtaRect.contains(wx, wy)) startNewRunAndFlap()
             }
             GameState.PLAYING -> {
                 performFlap()
@@ -528,6 +543,8 @@ class GameView(context: Context) : SurfaceView(context), SurfaceHolder.Callback,
     }
 
     private fun resetRun() {
+        gameOverCooldown = 0f
+        deathSceneTime = 0f
         birdY = 300f
         birdVy = 0f
         birdRot = 0f
@@ -603,19 +620,28 @@ class GameView(context: Context) : SurfaceView(context), SurfaceHolder.Callback,
 
     override fun run() {
         var lastNs = System.nanoTime()
+        var nextFrameNs = lastNs
+        val frameNs = 1_000_000_000L / 60L
         while (running) {
+            val waitNs = nextFrameNs - System.nanoTime()
+            if (waitNs > 0) {
+                try {
+                    Thread.sleep(waitNs / 1_000_000L, (waitNs % 1_000_000L).toInt())
+                } catch (_: InterruptedException) {
+                    break
+                }
+            }
+            if (!running) break
             val nowNs = System.nanoTime()
             val dt = ((nowNs - lastNs) / 1_000_000_000f).coerceAtMost(0.05f)
             lastNs = nowNs
+            nextFrameNs = max(nextFrameNs + frameNs, nowNs)
 
-            synchronized(this) {
-                update(dt)
-            }
-
-            val canvas = holder.lockCanvas()
+            val canvas = try { holder.lockHardwareCanvas() } catch (_: IllegalStateException) { null }
             if (canvas != null) {
                 try {
                     synchronized(this) {
+                        update(dt)
                         render(canvas)
                     }
                 } finally {
@@ -665,25 +691,8 @@ class GameView(context: Context) : SurfaceView(context), SurfaceHolder.Callback,
         rainW += ((if (currentWeather == WeatherType.RAIN) 1f else 0f) - rainW) * wLerp
         snowW += ((if (currentWeather == WeatherType.SNOW) 1f else 0f) - snowW) * wLerp
 
-        // 3. Volumetric clouds, distant flocks & Sun occlusion darkness calculation
-        val sunX = worldW * (0.74f - noonW * 0.22f)
-        val sunY = 104f - noonW * 32f
-        var maxOcc = 0f
+        // Move distant birds across the sky.
         if (!isPaused) {
-            for (c in clouds) {
-                c.x -= c.speed * dt
-                if (c.x + c.width < -60f) {
-                    c.x = worldW + 90f + Random.nextFloat() * 160f
-                }
-                val cx = c.x + c.width * 0.5f
-                val cy = c.y + c.height * 0.5f
-                val dx = abs(sunX - cx) / (c.width * 0.54f)
-                val dy = abs(sunY - cy) / (c.height * 0.78f)
-                val dist = sqrt(dx * dx + dy * dy)
-                if (dist < 1f) {
-                    maxOcc = max(maxOcc, (1f - dist).coerceIn(0f, 1f))
-                }
-            }
             for (db in distantBirds) {
                 db.x -= db.speed * dt
                 db.wingPhase += dt * 7.5f
@@ -693,8 +702,7 @@ class GameView(context: Context) : SurfaceView(context), SurfaceHolder.Callback,
                 }
             }
         }
-        val targetOcc = maxOcc * (dayW + noonW).coerceIn(0f, 1f)
-        sunOcclusion += (targetOcc - sunOcclusion) * min(1f, dt * 3.2f)
+        sunOcclusion = 0f
 
         // 4. Precipitation, fireflies & bird natural blink
         if (!isPaused) {
@@ -872,12 +880,14 @@ class GameView(context: Context) : SurfaceView(context), SurfaceHolder.Callback,
                 }
             }
             GameState.GAME_OVER -> {
-                gameOverCooldown = max(0f, gameOverCooldown - dt)
                 if (birdY + BIRD_HIT_R < GROUND_Y) {
                     birdVy += 1900f * dt
                     birdY = min(GROUND_Y - BIRD_HIT_R, birdY + birdVy * dt)
                     birdRot = min(1.4f, birdRot + dt * 5.5f)
+                } else {
+                    deathSceneTime += dt
                 }
+                gameOverCooldown = max(0f, 2.8f - deathSceneTime)
             }
         }
 
@@ -925,7 +935,9 @@ class GameView(context: Context) : SurfaceView(context), SurfaceHolder.Callback,
     private fun triggerGameOver() {
         if (gameState == GameState.GAME_OVER) return
         gameState = GameState.GAME_OVER
-        gameOverCooldown = 0.45f
+        gameOverCooldown = 2.8f
+        deathSceneTime = 0f
+        birdVy = max(0f, birdVy)
         flashAlpha = 0.72f
         shakeTime = 0.28f
         sound.playCrash()
@@ -959,6 +971,7 @@ class GameView(context: Context) : SurfaceView(context), SurfaceHolder.Callback,
     }
 
     private fun render(canvas: Canvas) {
+        canvas.drawColor(Color.BLACK)
         canvas.save()
         canvas.scale(scaleToScreen, scaleToScreen)
 
@@ -1024,19 +1037,11 @@ class GameView(context: Context) : SurfaceView(context), SurfaceHolder.Callback,
         if (sunVis > 0.02f) {
             val sunX = worldW * (0.74f - noonW * 0.22f)
             val sunY = 104f - noonW * 32f
-            val dim = 1f - sunOcclusion * 0.72f
-            paint.color = Color.argb((110 * sunVis * dim).toInt(), 254, 240, 138)
-            canvas.drawCircle(sunX, sunY, 52f, paint)
-            paint.color = Color.argb((240 * sunVis * dim).toInt(), 254, 249, 195)
-            canvas.drawCircle(sunX, sunY, 24f, paint)
-        }
-
-        // Drifting 2.5D Clouds
-        for (c in clouds) {
-            val alpha = (210 * (1f - nightW * 0.55f)).toInt()
-            paint.color = Color.argb(alpha, 245, 249, 255)
-            tmpDst.set(c.x, c.y, c.x + c.width, c.y + c.height)
-            canvas.drawRoundRect(tmpDst, c.height * 0.5f, c.height * 0.5f, paint)
+            paint.color = Color.WHITE
+            paint.alpha = (255 * sunVis).toInt().coerceIn(0, 255)
+            tmpDst.set(sunX - 34f, sunY - 34f, sunX + 34f, sunY + 34f)
+            canvas.drawBitmap(sunBitmap, null, tmpDst, paint)
+            paint.alpha = 255
         }
 
         // Cloud-Over-Sun Darkness & Weather Atmosphere
@@ -1167,34 +1172,18 @@ class GameView(context: Context) : SurfaceView(context), SurfaceHolder.Callback,
         }
         paint.alpha = 255
 
-        // 6. Living 2.5D Bird Sprite (Breathing + Wing-Beat Flutter + Eye Blink)
-        canvas.save()
-        canvas.translate(birdX, birdY)
-        canvas.rotate(Math.toDegrees(birdRot.toDouble()).toFloat())
-        val breath = 1f + sin(idleTime * 5.2f) * 0.022f
-        val wingBeat = if (flapAnim > 0f) sin(flapAnim * Math.PI.toFloat() * 3f) * 0.09f else 0f
-        val sx = (1f + birdSquash * 0.14f - wingBeat) * breath
-        val sy = (1f - birdSquash * 0.12f + wingBeat) * breath
-        canvas.scale(sx, sy)
-        canvas.drawBitmap(birdBitmap, null, tmpBirdRect, paint)
-
-        val blinkAmt = sin(blinkProgress)
-        if (blinkAmt > 0.15f) {
-            paint.style = Paint.Style.FILL
-            paint.color = Color.rgb(234, 179, 8)
-            tmpEye1.set(13f - 7.5f, -7f - 8.5f * blinkAmt, 13f + 7.5f, -7f + 8.5f * blinkAmt)
-            tmpEye2.set(25f - 4.5f, -7f - 6.5f * blinkAmt, 25f + 4.5f, -7f + 6.5f * blinkAmt)
-            canvas.drawOval(tmpEye1, paint)
-            canvas.drawOval(tmpEye2, paint)
-
-            paint.style = Paint.Style.STROKE
-            paint.strokeWidth = 1.6f
-            paint.color = Color.rgb(146, 64, 14)
-            canvas.drawOval(tmpEye1, paint)
-            canvas.drawOval(tmpEye2, paint)
-            paint.style = Paint.Style.FILL
+        // 6. Resolution-independent bird and the playful crash sequence.
+        if (gameState != GameState.GAME_OVER || deathSceneTime < 1.65f) {
+            canvas.save()
+            canvas.translate(birdX, birdY)
+            canvas.rotate(Math.toDegrees(birdRot.toDouble()).toFloat())
+            val breath = 1f + sin(idleTime * 5.2f) * 0.022f
+            val wingBeat = if (flapAnim > 0f) sin(flapAnim * Math.PI.toFloat() * 3f) * 0.09f else 0f
+            canvas.scale((1f + birdSquash * 0.14f - wingBeat) * breath, (1f - birdSquash * 0.12f + wingBeat) * breath)
+            drawBird(canvas)
+            canvas.restore()
         }
-        canvas.restore()
+        if (gameState == GameState.GAME_OVER && deathSceneTime > 0f) drawCat(canvas, birdX)
 
         // 7. Foreground Precipitation (Rain Streaks & Snowflakes)
         if (rainW > 0.02f) {
@@ -1279,7 +1268,7 @@ class GameView(context: Context) : SurfaceView(context), SurfaceHolder.Callback,
             }
             GameState.TITLE_MENU -> drawTitleCard(canvas)
             GameState.PAUSED -> drawPausedCard(canvas)
-            GameState.GAME_OVER -> drawGameOverCard(canvas)
+            GameState.GAME_OVER -> if (gameOverCooldown <= 0f) drawGameOverCard(canvas)
         }
 
         if (flashAlpha > 0f) {
@@ -1287,6 +1276,93 @@ class GameView(context: Context) : SurfaceView(context), SurfaceHolder.Callback,
             canvas.drawRect(0f, 0f, worldW, WORLD_H, paint)
         }
 
+        canvas.restore()
+    }
+
+    private fun drawBird(canvas: Canvas) {
+        paint.style = Paint.Style.FILL
+        paint.color = Color.rgb(166, 90, 23)
+        birdPath.reset()
+        birdPath.moveTo(-18f, 4f)
+        birdPath.lineTo(-36f, -9f)
+        birdPath.lineTo(-31f, 10f)
+        birdPath.lineTo(-38f, 15f)
+        birdPath.lineTo(-17f, 18f)
+        birdPath.close()
+        canvas.drawPath(birdPath, paint)
+        paint.color = Color.rgb(194, 119, 37)
+        canvas.drawOval(-25f, -23f, 28f, 27f, paint)
+        paint.color = Color.rgb(245, 192, 91)
+        canvas.drawOval(-20f, -24f, 26f, 19f, paint)
+        paint.color = Color.rgb(255, 224, 154)
+        canvas.drawOval(-10f, 1f, 24f, 25f, paint)
+        paint.color = Color.rgb(174, 99, 33)
+        canvas.save()
+        canvas.rotate(-18f - flapAnim * 20f, -11f, 3f)
+        canvas.drawOval(-25f, -8f, 1f, 17f, paint)
+        paint.color = Color.rgb(224, 157, 66)
+        canvas.drawOval(-23f, -8f, -1f, 10f, paint)
+        canvas.restore()
+        paint.color = Color.rgb(255, 250, 230)
+        canvas.drawCircle(11f, -10f, 10f, paint)
+        canvas.drawCircle(27f, -9f, 7f, paint)
+        paint.color = Color.rgb(38, 29, 24)
+        canvas.drawCircle(14f, -9f, 4f, paint)
+        canvas.drawCircle(29f, -8f, 3f, paint)
+        paint.color = Color.WHITE
+        canvas.drawCircle(15f, -11f, 1.5f, paint)
+        canvas.drawCircle(30f, -10f, 1f, paint)
+        paint.color = Color.rgb(242, 137, 35)
+        birdPath.reset()
+        birdPath.moveTo(23f, 0f)
+        birdPath.quadTo(35f, -3f, 38f, 5f)
+        birdPath.quadTo(33f, 13f, 23f, 9f)
+        birdPath.close()
+        canvas.drawPath(birdPath, paint)
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 2.6f
+        paint.color = Color.rgb(44, 55, 56)
+        canvas.drawCircle(11f, -10f, 10f, paint)
+        canvas.drawCircle(27f, -9f, 7f, paint)
+        canvas.drawLine(21f, -10f, 20f, -10f, paint)
+        canvas.drawLine(1f, -11f, -6f, -13f, paint)
+        paint.style = Paint.Style.FILL
+    }
+
+    private fun drawCat(canvas: Canvas, birdX: Float) {
+        val approach = smoothstep((deathSceneTime / 1.1f).coerceIn(0f, 1f))
+        val x = worldW + 70f + (birdX + 35f - worldW - 70f) * approach
+        val chew = if (deathSceneTime > 1.2f) sin(deathSceneTime * 16f) * 3f else 0f
+        canvas.save()
+        canvas.translate(x, GROUND_Y - 8f)
+        paint.style = Paint.Style.STROKE
+        paint.strokeCap = Paint.Cap.ROUND
+        paint.strokeWidth = 9f
+        paint.color = Color.rgb(115, 73, 52)
+        canvas.drawArc(5f, -47f, 68f, 10f, -5f, 160f, false, paint)
+        paint.style = Paint.Style.FILL
+        paint.color = Color.rgb(164, 110, 75)
+        canvas.drawOval(-13f, -45f, 45f, 2f, paint)
+        canvas.drawCircle(-15f, -38f + chew, 21f, paint)
+        birdPath.reset()
+        birdPath.moveTo(-32f, -45f + chew)
+        birdPath.lineTo(-33f, -67f + chew)
+        birdPath.lineTo(-18f, -55f + chew)
+        birdPath.lineTo(-5f, -67f + chew)
+        birdPath.lineTo(0f, -44f + chew)
+        birdPath.close()
+        canvas.drawPath(birdPath, paint)
+        paint.color = Color.rgb(250, 226, 189)
+        canvas.drawOval(-31f, -36f + chew, -8f, -22f + chew, paint)
+        paint.color = Color.rgb(46, 36, 30)
+        canvas.drawCircle(-23f, -42f + chew, 2f, paint)
+        canvas.drawCircle(-10f, -42f + chew, 2f, paint)
+        canvas.drawCircle(-19f, -32f + chew, 2f, paint)
+        paint.strokeWidth = 1.5f
+        paint.style = Paint.Style.STROKE
+        canvas.drawLine(-29f, -30f + chew, -40f, -33f + chew, paint)
+        canvas.drawLine(-8f, -30f + chew, 3f, -33f + chew, paint)
+        paint.style = Paint.Style.FILL
         canvas.restore()
     }
 

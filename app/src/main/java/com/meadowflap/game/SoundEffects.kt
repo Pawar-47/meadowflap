@@ -20,7 +20,7 @@ class SoundEffects {
     private val pointPcm = synthesizeToneSequence(doubleArrayOf(659.25, 987.77), 65, 0.20)
     private val swoopPcm = synthesizeToneSequence(doubleArrayOf(659.25, 880.0, 1174.66), 65, 0.22)
     private val dewdropPcm = synthesizeToneSequence(doubleArrayOf(880.0, 1108.73, 1318.51), 50, 0.20)
-    private val crashPcm = synthesizeSweep(startHz = 180.0, endHz = 52.0, durationMs = 220, volume = 0.32)
+    private val crashPcm = synthesizePainChirp()
 
     fun playFlap() {
         playBuffer(flapPcm)
@@ -40,6 +40,21 @@ class SoundEffects {
 
     fun release() {
         executor.shutdownNow()
+    }
+
+    private fun synthesizePainChirp(): ShortArray {
+        val count = sampleRate * 360 / 1000
+        val pcm = ShortArray(count)
+        var phase = 0.0
+        for (i in pcm.indices) {
+            val t = i.toDouble() / count
+            val freq = 1550.0 - 820.0 * t + 180.0 * sin(2.0 * PI * t * 4.0)
+            phase += 2.0 * PI * freq / sampleRate
+            val envelope = (1.0 - t) * (0.65 + 0.35 * sin(2.0 * PI * t * 4.0))
+            pcm[i] = ((sin(phase) + 0.35 * sin(phase * 2.0)) * envelope * 0.24 * Short.MAX_VALUE)
+                .toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+        }
+        return pcm
     }
 
     private fun synthesizeSweep(startHz: Double, endHz: Double, durationMs: Int, volume: Double): ShortArray {
